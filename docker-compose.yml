@@ -1,0 +1,170 @@
+# ============================================
+# SVALINN: The AI-Resilient Firewall
+# Docker Compose - Defense-in-Depth Architecture
+# ============================================
+#
+# Network Topology:
+#   unsafe-net (AI Agents) <--> [SVALINN PROXY] <--> sanctum-net (Databases)
+#
+# The Proxy is the ONLY bridge between networks.
+# AI Agents CANNOT reach the database directly.
+
+services:
+  # ===========================================
+  # DATABASE LAYER (sanctum-net only)
+  # ===========================================
+
+  postgres-primary:
+    image: postgres:16-alpine
+    container_name: svalinn-db-primary
+    hostname: db-primary
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-svalinn_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: ${POSTGRES_DB:-svalinn_db}
+    volumes:
+      - postgres_primary_data:/var/lib/postgresql/data
+      - ./src/database/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./src/database/canary_tables.sql:/docker-entrypoint-initdb.d/02-canary.sql:ro
+      - ./src/database/primary.conf:/etc/postgresql/postgresql.conf:ro
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf
+    networks:
+      - sanctum-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-svalinn_admin}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  postgres-replica:
+    image: postgres:16-alpine
+    container_name: svalinn-db-replica
+    hostname: db-replica
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-svalinn_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: ${POSTGRES_DB:-svalinn_db}
+      # The replica will be configured via entrypoint
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+      - ./src/database/replica.conf:/etc/postgresql/postgresql.conf:ro
+      - ./src/database/replica_entrypoint.sh:/docker-entrypoint-initdb.d/00-replica-setup.sh:ro
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf
+    networks:
+      - sanctum-net
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ===========================================
+  # SECURITY LAYER (Bridge: both networks)
+  # ===========================================
+
+  svalinn-proxy:
+    build:
+      context: ./src/proxy
+      dockerfile: Dockerfile
+    container_name: svalinn-proxy
+    hostname: proxy
+    environment:
+      DB_HOST: db-primary
+      DB_PORT: 5432
+      DB_USER: ${POSTGRES_USER:-svalinn_admin}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      DB_NAME: ${POSTGRES_DB:-svalinn_db}
+      PROXY_PORT: ${PROXY_PORT:-8080}
+      LOG_LEVEL: ${PROXY_LOG_LEVEL:-INFO}
+    ports:
+      - "${PROXY_PORT:-8080}:8080"
+    networks:
+      - unsafe-net # Receives requests from AI agents
+      - sanctum-net # Connects to databases
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health').read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # ===========================================
+  # WATCHDOG (Host network for Docker control)
+  # ===========================================
+
+  svalinn-watchdog:
+    build:
+      context: ./src/watchdog
+      dockerfile: Dockerfile
+    container_name: svalinn-watchdog
+    hostname: watchdog
+    environment:
+      PROXY_CONTAINER: svalinn-proxy
+      AGENT_CONTAINER: svalinn-ai-agent
+      UNSAFE_NETWORK: svalinn_unsafe-net
+      KILL_SWITCH_ENABLED: ${KILL_SWITCH_ENABLED:-true}
+      POLL_INTERVAL: ${WATCHDOG_POLL_INTERVAL:-1}
+    volumes:
+      # Mount Docker socket to control other containers
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - sanctum-net # Can read proxy logs
+    depends_on:
+      - svalinn-proxy
+    restart: unless-stopped
+
+  # ===========================================
+  # THREAT SIMULATION (unsafe-net only)
+  # ===========================================
+
+  ai-agent-simulator:
+    build:
+      context: ./src/agent
+      dockerfile: Dockerfile
+    container_name: svalinn-ai-agent
+    hostname: ai-agent
+    environment:
+      PROXY_URL: http://proxy:8080
+      ATTACK_MODE: ${AGENT_ATTACK_MODE:-false}
+    networks:
+      - unsafe-net # CANNOT reach sanctum-net directly
+    depends_on:
+      svalinn-proxy:
+        condition: service_healthy
+    restart: unless-stopped
+
+# ===========================================
+# NETWORK DEFINITIONS
+# ===========================================
+
+networks:
+  # Network for AI Agents - ISOLATED from database AND internet
+  unsafe-net:
+    name: svalinn_unsafe-net  # Nombre fijo, independiente de la carpeta
+    driver: bridge
+    internal: true   # Air-Gap REAL. No internet access.
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+  # Network for Databases - ISOLATED from outside
+  sanctum-net:
+    name: svalinn_sanctum-net  # Nombre fijo, independiente de la carpeta
+    driver: bridge
+    internal: true # NO internet access
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+
+# ===========================================
+# PERSISTENT VOLUMES
+# ===========================================
+
+volumes:
+  postgres_primary_data:
+    name: svalinn_primary_data
+  postgres_replica_data:
+    name: svalinn_replica_data
